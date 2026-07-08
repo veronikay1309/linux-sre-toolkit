@@ -1,0 +1,14 @@
+# Python dependencies for SRE scripts
+# Install with: pip3 install -r requirements.txt
+
+# Database connectivity
+PyMySQL==1.1.1
+
+# DNS health checks (optional — falls back to system resolver without it)
+dnspython==2.6.1
+
+# RabbitMQ health checks (optional)
+pika==1.3.2
+
+# HTTP requests (used internally, stdlib fallback available)
+urllib3==2.2.1

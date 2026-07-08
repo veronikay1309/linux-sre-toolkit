@@ -1,0 +1,75 @@
+# =============================================================================
+# .gitignore — linux-sre-toolkit
+# =============================================================================
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.venv/
+venv/
+env/
+.env
+
+# Ansible secrets — never commit these!
+*.vault
+vault_password_file
+.vault_pass
+group_vars/*/vault.yml
+host_vars/*/vault.yml
+ansible/vault/
+
+# SSH keys
+*.pem
+*.key
+id_rsa
+id_ed25519
+*.ppk
+
+# TLS certificates
+*.crt
+*.p12
+*.pfx
+
+# Logs
+*.log
+logs/
+/var/log/
+
+# OS files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Docker volumes / local data
+docker/nginx-logs/
+docker/mariadb-init/
+docker/data/
+
+# Test output
+*.junit.xml
+.pytest_cache/
+coverage/
+.coverage
+
+# Temp files
+*.tmp
+*.bak
+*.backup
