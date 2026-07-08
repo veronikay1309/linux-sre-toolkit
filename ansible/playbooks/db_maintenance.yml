@@ -1,0 +1,128 @@
+---
+# =============================================================================
+# Playbook: Database Maintenance
+# Description: Performs routine MariaDB/Galera maintenance tasks including
+#              table analysis, optimization, slow query log rotation, and
+#              binary log purging. Safe for production use with checks.
+# Usage: ansible-playbook db_maintenance.yml -i inventory/hosts.ini
+# =============================================================================
+
+- name: Database Maintenance — Galera / MariaDB
+  hosts: databases
+  gather_facts: true
+  become: true
+  serial: 1   # Maintain quorum — one node at a time
+
+  vars:
+    mariadb_user: "{{ vault_db_user | default('sre_admin') }}"
+    mariadb_password: "{{ vault_db_password | default('') }}"
+    mariadb_socket: /var/run/mysqld/mysqld.sock
+    binlog_retain_days: 7
+    slow_query_log: /var/log/mysql/slow.log
+    maintenance_log: /var/log/sre/db_maintenance
+
+  pre_tasks:
+    - name: Ensure log directory exists
+      file:
+        path: "{{ maintenance_log }}"
+        state: directory
+        mode: '0755'
+
+    - name: Check Galera cluster size
+      shell: |
+        mysql -u {{ mariadb_user }} -p{{ mariadb_password }} \
+          -e "SHOW STATUS LIKE 'wsrep_cluster_size';" | awk 'NR==2 {print $2}'
+      register: cluster_size
+      changed_when: false
+      no_log: true
+
+    - name: Abort if cluster size < 3 (not safe for maintenance)
+      fail:
+        msg: "Galera cluster size is {{ cluster_size.stdout }}. Expected >= 3. Aborting."
+      when: cluster_size.stdout | int < 3
+
+    - name: Check this node's sync status
+      shell: |
+        mysql -u {{ mariadb_user }} -p{{ mariadb_password }} \
+          -e "SHOW STATUS LIKE 'wsrep_local_state_comment';" | awk 'NR==2 {print $2}'
+      register: sync_status
+      changed_when: false
+      no_log: true
+
+    - name: Abort if node is not synced
+      fail:
+        msg: "Node {{ inventory_hostname }} is not Synced (state: {{ sync_status.stdout }}). Skipping."
+      when: sync_status.stdout != "Synced"
+
+  tasks:
+    - name: Run ANALYZE TABLE on all user databases
+      shell: |
+        mysql -u {{ mariadb_user }} -p{{ mariadb_password }} \
+          --socket {{ mariadb_socket }} \
+          -e "SELECT CONCAT('ANALYZE TABLE ', table_schema, '.', table_name, ';')
+              FROM information_schema.tables
+              WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys')
+              AND engine = 'InnoDB';" -s -r | \
+          mysql -u {{ mariadb_user }} -p{{ mariadb_password }} --socket {{ mariadb_socket }}
+      register: analyze_result
+      no_log: true
+      changed_when: true
+
+    - name: Purge old binary logs
+      shell: |
+        mysql -u {{ mariadb_user }} -p{{ mariadb_password }} \
+          -e "PURGE BINARY LOGS BEFORE DATE_SUB(NOW(), INTERVAL {{ binlog_retain_days }} DAY);"
+      no_log: true
+      changed_when: true
+
+    - name: Rotate slow query log
+      shell: |
+        if [ -f "{{ slow_query_log }}" ]; then
+          mv {{ slow_query_log }} {{ slow_query_log }}.$(date +%Y%m%d)
+          mysqladmin -u {{ mariadb_user }} -p{{ mariadb_password }} flush-logs
+        fi
+      no_log: true
+      changed_when: true
+
+    - name: Check for tables with high fragmentation
+      shell: |
+        mysql -u {{ mariadb_user }} -p{{ mariadb_password }} \
+          -e "SELECT table_schema, table_name, data_free/1024/1024 AS fragmented_mb
+              FROM information_schema.tables
+              WHERE data_free > 104857600
+              AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys')
+              ORDER BY data_free DESC LIMIT 10;" 2>/dev/null
+      register: fragmented_tables
+      no_log: true
+      changed_when: false
+
+    - name: Log fragmented tables report
+      copy:
+        content: |
+          DB Maintenance Report — {{ inventory_hostname }}
+          Date: {{ ansible_date_time.iso8601 }}
+
+          === Fragmented Tables (>100MB) ===
+          {{ fragmented_tables.stdout }}
+
+          === Binary Log Purge: Done (retain {{ binlog_retain_days }} days) ===
+          === Table Analysis: Done ===
+        dest: "{{ maintenance_log }}/report_{{ ansible_date_time.date }}.txt"
+
+  post_tasks:
+    - name: Verify database is still accessible
+      shell: |
+        mysql -u {{ mariadb_user }} -p{{ mariadb_password }} \
+          -e "SELECT 1;" --socket {{ mariadb_socket }}
+      register: db_check
+      changed_when: false
+      no_log: true
+
+    - name: Fail if database is not responding post-maintenance
+      fail:
+        msg: "Database on {{ inventory_hostname }} is NOT responding after maintenance!"
+      when: db_check.rc != 0
+
+    - name: Maintenance complete notification
+      debug:
+        msg: "✅ DB maintenance completed on {{ inventory_hostname }} at {{ ansible_date_time.iso8601 }}"

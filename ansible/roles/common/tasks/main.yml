@@ -1,0 +1,87 @@
+---
+# common role — baseline Linux system configuration
+- name: Set system hostname
+  hostname:
+    name: "{{ inventory_hostname }}"
+
+- name: Ensure essential packages are installed
+  package:
+    name:
+      - curl
+      - wget
+      - vim
+      - htop
+      - net-tools
+      - lsof
+      - tcpdump
+      - sysstat
+      - iotop
+      - lvm2
+      - chrony
+      - rsyslog
+      - logrotate
+      - unzip
+      - python3
+      - python3-pip
+    state: present
+
+- name: Set timezone to Asia/Kolkata
+  timezone:
+    name: Asia/Kolkata
+
+- name: Configure NTP via chrony
+  template:
+    src: chrony.conf.j2
+    dest: /etc/chrony.conf
+  notify: Restart chrony
+
+- name: Ensure sysctl parameters for production tuning
+  sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    reload: true
+  loop:
+    - { key: "vm.swappiness", value: "10" }
+    - { key: "net.core.somaxconn", value: "65535" }
+    - { key: "net.ipv4.tcp_max_syn_backlog", value: "8192" }
+    - { key: "fs.file-max", value: "2097152" }
+    - { key: "net.ipv4.ip_local_port_range", value: "1024 65535" }
+
+- name: Set open file limits for services
+  pam_limits:
+    domain: "*"
+    limit_type: "{{ item.type }}"
+    limit_item: nofile
+    value: "{{ item.value }}"
+  loop:
+    - { type: "soft", value: "65536" }
+    - { type: "hard", value: "131072" }
+
+- name: Ensure SRE log directory exists
+  file:
+    path: /var/log/sre
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Configure logrotate for SRE logs
+  copy:
+    dest: /etc/logrotate.d/sre
+    content: |
+      /var/log/sre/*.log {
+          daily
+          rotate 14
+          compress
+          delaycompress
+          missingok
+          notifempty
+          create 0644 root root
+      }
+
+handlers:
+  - name: Restart chrony
+    systemd:
+      name: chronyd
+      state: restarted

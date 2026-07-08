@@ -1,0 +1,170 @@
+# =============================================================================
+# proxy.conf.j2 — Main Nginx Proxy Configuration Template (Jinja2)
+# =============================================================================
+# Production-grade Nginx configuration with:
+#  - TLS termination
+#  - Reverse proxy to backend upstreams
+#  - Security headers (HSTS, CSP, X-Frame-Options)
+#  - Rate limiting
+#  - Access & error logging
+#  - Gzip compression
+# =============================================================================
+
+user  nginx;
+worker_processes  auto;
+worker_rlimit_nofile  65535;
+error_log  /var/log/nginx/error.log warn;
+pid        /var/run/nginx.pid;
+
+events {
+    worker_connections  4096;
+    use                 epoll;
+    multi_accept        on;
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+
+    # ─── Logging ───────────────────────────────────────────────────────────
+    log_format main '$remote_addr - $remote_user [$time_local] '
+                    '"$request" $status $body_bytes_sent '
+                    '"$http_referer" "$http_user_agent" '
+                    'rt=$request_time uct=$upstream_connect_time '
+                    'uht=$upstream_header_time urt=$upstream_response_time';
+
+    access_log  /var/log/nginx/access.log  main buffer=16k flush=5s;
+
+    # ─── Performance Tuning ────────────────────────────────────────────────
+    sendfile            on;
+    tcp_nopush          on;
+    tcp_nodelay         on;
+    keepalive_timeout   75s;
+    keepalive_requests  1000;
+    reset_timedout_connection on;
+
+    # ─── Timeouts ─────────────────────────────────────────────────────────
+    client_body_timeout   30s;
+    client_header_timeout 30s;
+    send_timeout          30s;
+    proxy_connect_timeout 10s;
+    proxy_read_timeout    60s;
+    proxy_send_timeout    60s;
+
+    # ─── Buffer Sizes ─────────────────────────────────────────────────────
+    client_max_body_size     50m;
+    client_body_buffer_size  128k;
+    proxy_buffer_size        16k;
+    proxy_buffers            8 16k;
+    proxy_busy_buffers_size  32k;
+
+    # ─── Gzip ─────────────────────────────────────────────────────────────
+    gzip              on;
+    gzip_vary         on;
+    gzip_proxied      any;
+    gzip_comp_level   5;
+    gzip_types        text/plain text/css application/json application/javascript
+                      text/xml application/xml application/xml+rss text/javascript;
+
+    # ─── Rate Limiting Zones ───────────────────────────────────────────────
+    limit_req_zone  $binary_remote_addr  zone=api_limit:10m    rate=100r/s;
+    limit_req_zone  $binary_remote_addr  zone=login_limit:1m   rate=5r/s;
+    limit_conn_zone $binary_remote_addr  zone=conn_limit:10m;
+
+    # Hide Nginx version
+    server_tokens off;
+
+    # ─── Upstream Configs ─────────────────────────────────────────────────
+    include /etc/nginx/conf.d/upstream.conf;
+    include /etc/nginx/conf.d/*.conf;
+
+    # ─── HTTP → HTTPS Redirect ─────────────────────────────────────────────
+    server {
+        listen       80;
+        listen       [::]:80;
+        server_name  {{ server_name | default('_') }};
+
+        location /.well-known/acme-challenge/ {
+            root /var/www/html;
+        }
+
+        location / {
+            return 301 https://$host$request_uri;
+        }
+    }
+
+    # ─── HTTPS Server ──────────────────────────────────────────────────────
+    server {
+        listen       443 ssl http2;
+        listen       [::]:443 ssl http2;
+        server_name  {{ server_name | default('example.com') }};
+
+        # TLS Configuration
+        ssl_certificate      {{ ssl_cert_path | default('/etc/ssl/certs/server.crt') }};
+        ssl_certificate_key  {{ ssl_key_path  | default('/etc/ssl/private/server.key') }};
+        ssl_session_cache    shared:SSL:50m;
+        ssl_session_timeout  1d;
+        ssl_session_tickets  off;
+
+        ssl_protocols        TLSv1.2 TLSv1.3;
+        ssl_ciphers          ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384;
+        ssl_prefer_server_ciphers off;
+        ssl_dhparam          /etc/nginx/dhparam.pem;
+
+        # OCSP Stapling
+        ssl_stapling         on;
+        ssl_stapling_verify  on;
+
+        # ─── Security Headers ───────────────────────────────────────────
+        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+        add_header X-Frame-Options           "SAMEORIGIN"                                  always;
+        add_header X-Content-Type-Options    "nosniff"                                     always;
+        add_header X-XSS-Protection          "1; mode=block"                               always;
+        add_header Referrer-Policy           "strict-origin-when-cross-origin"             always;
+        add_header Permissions-Policy        "geolocation=(), microphone=()"               always;
+
+        # ─── Health Check ───────────────────────────────────────────────
+        location /health {
+            access_log off;
+            return 200 "OK\n";
+            add_header Content-Type text/plain;
+        }
+
+        # ─── API Proxy ──────────────────────────────────────────────────
+        location /api/ {
+            limit_req  zone=api_limit  burst=200 nodelay;
+            limit_conn conn_limit 50;
+
+            proxy_pass         http://app_backend;
+            proxy_http_version 1.1;
+            proxy_set_header   Connection       "";
+            proxy_set_header   Host             $host;
+            proxy_set_header   X-Real-IP        $remote_addr;
+            proxy_set_header   X-Forwarded-For  $proxy_add_x_forwarded_for;
+            proxy_set_header   X-Forwarded-Proto https;
+
+            proxy_next_upstream error timeout http_502 http_503 http_504;
+            proxy_next_upstream_tries 3;
+        }
+
+        # ─── Payment Proxy ──────────────────────────────────────────────
+        location /payment/ {
+            limit_req  zone=login_limit  burst=20 nodelay;
+
+            proxy_pass         http://payment_backend;
+            proxy_http_version 1.1;
+            proxy_set_header   Connection       "";
+            proxy_set_header   Host             $host;
+            proxy_set_header   X-Real-IP        $remote_addr;
+            proxy_set_header   X-Forwarded-For  $proxy_add_x_forwarded_for;
+            proxy_set_header   X-Forwarded-Proto https;
+        }
+
+        # ─── 50x Error Handling ──────────────────────────────────────────
+        error_page 502 503 504 /50x.html;
+        location = /50x.html {
+            root /usr/share/nginx/html;
+            internal;
+        }
+    }
+}

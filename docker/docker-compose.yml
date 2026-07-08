@@ -1,0 +1,148 @@
+version: "3.9"
+
+# =============================================================================
+# docker-compose.yml — Local SRE Test Environment
+# =============================================================================
+# Spins up the full distributed system stack locally for development and
+# testing of health check scripts and Ansible playbooks.
+#
+# Services:
+#   - MariaDB (simulating Galera single-node)
+#   - Nginx (reverse proxy)
+#   - Elasticsearch
+#   - RabbitMQ (with management UI)
+#   - Aerospike
+#
+# Usage:
+#   docker compose up -d
+#   docker compose logs -f
+#   docker compose down -v
+# =============================================================================
+
+networks:
+  sre-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+
+volumes:
+  mariadb-data:
+  elasticsearch-data:
+  rabbitmq-data:
+
+services:
+
+  # ─── MariaDB (Galera-compatible) ─────────────────────────────────────────
+  mariadb:
+    image: mariadb:10.11
+    container_name: sre-mariadb
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: sre_root_pass
+      MYSQL_DATABASE:      sre_testdb
+      MYSQL_USER:          sre_admin
+      MYSQL_PASSWORD:      sre_admin_pass
+    ports:
+      - "3306:3306"
+    volumes:
+      - mariadb-data:/var/lib/mysql
+      - ./mariadb-init:/docker-entrypoint-initdb.d:ro
+    networks:
+      sre-net:
+        ipv4_address: 172.20.0.10
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "sre_admin", "-psre_admin_pass"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Nginx ───────────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: sre-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ../nginx/config/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx-logs:/var/log/nginx
+    depends_on:
+      - mariadb
+    networks:
+      sre-net:
+        ipv4_address: 172.20.0.20
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ─── Elasticsearch ───────────────────────────────────────────────────────
+  elasticsearch:
+    image: elasticsearch:8.13.0
+    container_name: sre-elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - cluster.name=sre-local
+      - node.name=sre-es-01
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+    networks:
+      sre-net:
+        ipv4_address: 172.20.0.30
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"\\|\"status\":\"yellow\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  # ─── RabbitMQ ────────────────────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: sre-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: sre_admin
+      RABBITMQ_DEFAULT_PASS: sre_admin_pass
+      RABBITMQ_DEFAULT_VHOST: sre_vhost
+    ports:
+      - "5672:5672"    # AMQP
+      - "15672:15672"  # Management UI → http://localhost:15672
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    networks:
+      sre-net:
+        ipv4_address: 172.20.0.40
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+
+  # ─── Aerospike ───────────────────────────────────────────────────────────
+  aerospike:
+    image: aerospike/aerospike-server:7.0.0.0
+    container_name: sre-aerospike
+    restart: unless-stopped
+    ports:
+      - "3000:3000"   # Service port
+      - "3001:3001"   # Fabric port
+      - "3002:3002"   # Heartbeat port
+    networks:
+      sre-net:
+        ipv4_address: 172.20.0.50
+    healthcheck:
+      test: ["CMD", "asinfo", "-v", "status", "-p", "3000"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

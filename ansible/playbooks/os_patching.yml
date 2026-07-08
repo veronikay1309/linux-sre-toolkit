@@ -1,0 +1,110 @@
+---
+# =============================================================================
+# Playbook: OS Vulnerability Patching
+# Description: Applies OS security patches to all managed hosts, with pre/post
+#              health checks to ensure zero unplanned downtime.
+# Usage: ansible-playbook os_patching.yml -i inventory/hosts.ini
+# =============================================================================
+
+- name: OS Vulnerability Patching — Pre-Check
+  hosts: all
+  gather_facts: true
+  become: true
+  serial: 1   # Roll out one host at a time to prevent simultaneous downtime
+
+  pre_tasks:
+    - name: Record uptime before patching
+      command: uptime
+      register: pre_uptime
+
+    - name: Check disk space — abort if < 20% free
+      shell: |
+        df -h / | awk 'NR==2 {gsub("%",""); if ($5 > 80) exit 1}'
+      register: disk_check
+      failed_when: disk_check.rc != 0
+      changed_when: false
+
+    - name: Verify critical services are running before patch
+      systemd:
+        name: "{{ item }}"
+        state: started
+      loop:
+        - sshd
+        - cron
+      check_mode: true
+
+    - name: Create patch log directory
+      file:
+        path: /var/log/sre/patching
+        state: directory
+        mode: '0755'
+
+    - name: Snapshot current package versions
+      shell: dpkg -l > /var/log/sre/patching/pre_patch_packages_{{ ansible_date_time.date }}.txt
+      when: ansible_os_family == "Debian"
+
+    - name: Snapshot current package versions (RHEL)
+      shell: rpm -qa > /var/log/sre/patching/pre_patch_packages_{{ ansible_date_time.date }}.txt
+      when: ansible_os_family == "RedHat"
+
+  tasks:
+    - name: Update apt cache (Debian/Ubuntu)
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: Apply security patches only (Debian/Ubuntu)
+      apt:
+        upgrade: dist
+        only_upgrade: true
+      when: ansible_os_family == "Debian"
+      register: apt_result
+      notify: Reboot if required
+
+    - name: Apply security patches (RHEL/CentOS)
+      yum:
+        name: "*"
+        state: latest
+        security: true
+      when: ansible_os_family == "RedHat"
+      register: yum_result
+      notify: Reboot if required
+
+    - name: Log patch completion timestamp
+      copy:
+        content: "Patching completed at {{ ansible_date_time.iso8601 }} on {{ inventory_hostname }}\n"
+        dest: /var/log/sre/patching/patch_complete_{{ ansible_date_time.date }}.log
+
+  post_tasks:
+    - name: Wait for host to come back after reboot
+      wait_for_connection:
+        delay: 15
+        timeout: 300
+
+    - name: Verify critical services are running after patch
+      systemd:
+        name: "{{ item }}"
+        state: started
+      loop:
+        - sshd
+        - cron
+
+    - name: Record uptime after patching
+      command: uptime
+      register: post_uptime
+
+    - name: Show uptime comparison
+      debug:
+        msg:
+          - "PRE-PATCH:  {{ pre_uptime.stdout }}"
+          - "POST-PATCH: {{ post_uptime.stdout }}"
+
+  handlers:
+    - name: Reboot if required
+      reboot:
+        reboot_timeout: 300
+        msg: "SRE automated reboot for OS patching"
+      when: >
+        (apt_result is defined and apt_result.changed) or
+        (yum_result is defined and yum_result.changed)

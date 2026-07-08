@@ -1,0 +1,182 @@
+groups:
+  - name: sre.infrastructure
+    rules:
+
+      # ─── Service Availability ──────────────────────────────────────────────
+      - alert: ServiceDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: sre
+        annotations:
+          summary: "Service {{ $labels.job }} on {{ $labels.instance }} is DOWN"
+          description: "Service has been unreachable for more than 2 minutes."
+          runbook: "https://wiki.internal/sre/runbooks/service-down"
+
+      # ─── Disk Space ───────────────────────────────────────────────────────
+      - alert: DiskSpaceWarning
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes) * 100 < 20
+        for: 5m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "Low disk space on {{ $labels.instance }} ({{ $labels.mountpoint }})"
+          description: "Only {{ $value | printf \"%.1f\" }}% disk space remaining."
+          runbook: "https://wiki.internal/sre/runbooks/disk-expansion"
+
+      - alert: DiskSpaceCritical
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes) * 100 < 10
+        for: 2m
+        labels:
+          severity: critical
+          team: sre
+        annotations:
+          summary: "CRITICAL disk space on {{ $labels.instance }} ({{ $labels.mountpoint }})"
+          description: "Only {{ $value | printf \"%.1f\" }}% disk space remaining. Immediate action required."
+
+      # ─── LVM Free Space ───────────────────────────────────────────────────
+      - alert: LVMFreeSpaceLow
+        expr: (lvm_lv_size_bytes - lvm_lv_data_bytes) / lvm_lv_size_bytes * 100 < 15
+        for: 5m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "LVM LV {{ $labels.lv_name }} is {{ $value | printf \"%.1f\" }}% full"
+
+      # ─── Memory ───────────────────────────────────────────────────────────
+      - alert: HighMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 90
+        for: 10m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "High memory usage on {{ $labels.instance }}: {{ $value | printf \"%.1f\" }}%"
+
+      # ─── CPU ──────────────────────────────────────────────────────────────
+      - alert: HighCPUUsage
+        expr: 100 - (avg by(instance)(rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 10m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "High CPU usage on {{ $labels.instance }}: {{ $value | printf \"%.1f\" }}%"
+
+      # ─── Load Average ─────────────────────────────────────────────────────
+      - alert: HighLoadAverage
+        expr: node_load1 > (count without(cpu, mode)(node_cpu_seconds_total{mode="idle"}) * 2)
+        for: 5m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "High 1m load average on {{ $labels.instance }}: {{ $value | printf \"%.2f\" }}"
+
+  - name: sre.galera
+    rules:
+
+      - alert: GaleraClusterSizeLow
+        expr: mysql_global_status_wsrep_cluster_size < 3
+        for: 1m
+        labels:
+          severity: critical
+          team: sre
+        annotations:
+          summary: "Galera cluster size dropped to {{ $value }} on {{ $labels.instance }}"
+          description: "Expected 3+ nodes. Cluster may be split-brained."
+          runbook: "https://wiki.internal/sre/runbooks/galera-recovery"
+
+      - alert: GaleraNodeNotSynced
+        expr: mysql_global_status_wsrep_local_state != 4
+        for: 2m
+        labels:
+          severity: critical
+          team: sre
+        annotations:
+          summary: "Galera node {{ $labels.instance }} is not Synced (state={{ $value }})"
+
+      - alert: GaleraFlowControlActive
+        expr: mysql_global_status_wsrep_flow_control_paused > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "Galera flow control paused {{ $value | printf \"%.2f\" }}% on {{ $labels.instance }}"
+          description: "High flow control indicates a lagging node. Check replication lag."
+
+  - name: sre.nginx
+    rules:
+
+      - alert: NginxDown
+        expr: nginx_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: sre
+        annotations:
+          summary: "Nginx is down on {{ $labels.instance }}"
+
+      - alert: NginxHighErrorRate
+        expr: rate(nginx_http_requests_total{status=~"5.."}[5m]) / rate(nginx_http_requests_total[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "Nginx 5xx error rate > 5% on {{ $labels.instance }}: {{ $value | printf \"%.2f\" }}"
+
+  - name: sre.tls
+    rules:
+
+      - alert: TLSCertExpiringSoon
+        expr: probe_ssl_earliest_cert_expiry - time() < 86400 * 30
+        for: 1h
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "TLS cert expiring in {{ $value | humanizeDuration }} for {{ $labels.instance }}"
+
+      - alert: TLSCertExpiryCritical
+        expr: probe_ssl_earliest_cert_expiry - time() < 86400 * 7
+        for: 1h
+        labels:
+          severity: critical
+          team: sre
+        annotations:
+          summary: "TLS cert expires in {{ $value | humanizeDuration }} for {{ $labels.instance }}!"
+
+  - name: sre.elasticsearch
+    rules:
+
+      - alert: ElasticsearchClusterRed
+        expr: elasticsearch_cluster_health_status{color="red"} == 1
+        for: 2m
+        labels:
+          severity: critical
+          team: sre
+        annotations:
+          summary: "Elasticsearch cluster is RED on {{ $labels.instance }}"
+
+      - alert: ElasticsearchClusterYellow
+        expr: elasticsearch_cluster_health_status{color="yellow"} == 1
+        for: 10m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "Elasticsearch cluster is YELLOW on {{ $labels.instance }}"
+
+      - alert: ElasticsearchUnassignedShards
+        expr: elasticsearch_cluster_health_unassigned_shards > 0
+        for: 5m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "{{ $value }} unassigned shards in Elasticsearch on {{ $labels.instance }}"

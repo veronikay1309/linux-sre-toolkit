@@ -1,0 +1,42 @@
+# =============================================================================
+# SRE Automation — Sample Crontab Entries
+# =============================================================================
+# These entries are installed by scripts/bash/cron_setup.sh
+# Copy individual entries to /etc/cron.d/ or user crontab as needed.
+#
+# Format: minute hour day-of-month month day-of-week user command
+# =============================================================================
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+MAILTO=""
+
+# ─── Service Watchdog (every 2 minutes) ─────────────────────────────────────
+*/2 * * * * root bash /opt/sre/scripts/bash/service_watchdog.sh >> /var/log/sre/watchdog.log 2>&1
+
+# ─── TLS Certificate Expiry Check (daily at 8am) ────────────────────────────
+0 8 * * * root python3 /opt/sre/scripts/python/tls_cert_checker.py --hosts /etc/sre/tls_hosts.txt --warn-days 30 >> /var/log/sre/tls_check.log 2>&1
+
+# ─── DNS Health Check (every 15 minutes) ────────────────────────────────────
+*/15 * * * * root python3 /opt/sre/scripts/python/dns_health_check.py --hosts /etc/sre/dns_hosts.txt >> /var/log/sre/dns_check.log 2>&1
+
+# ─── Distributed System Health (every 5 minutes) ────────────────────────────
+*/5 * * * * root python3 /opt/sre/scripts/python/distributed_health.py --all >> /var/log/sre/dist_health.log 2>&1
+
+# ─── DB Shard / Partition Report (daily at 6am) ─────────────────────────────
+0 6 * * * root python3 /opt/sre/scripts/python/db_shard_manager.py --report >> /var/log/sre/db_shards.log 2>&1
+
+# ─── Disk Space Alert (every 10 minutes) ────────────────────────────────────
+*/10 * * * * root df -h | awk 'NR>1 && $5+0 > 85 {print "DISK ALERT: " $6 " at " $5}' >> /var/log/sre/disk_alerts.log
+
+# ─── SRE Log Rotation Cleanup (weekly Sunday at 2am) ────────────────────────
+0 2 * * 0 root find /var/log/sre -name "*.log" -mtime +30 -exec gzip {} \; && find /var/log/sre -name "*.gz" -mtime +60 -delete
+
+# ─── LVM Free Space Check (every hour) ──────────────────────────────────────
+0 * * * * root bash /opt/sre/scripts/bash/lvm_manager.sh --status >> /var/log/sre/lvm_status.log 2>&1
+
+# ─── System Memory & Load Snapshot (every 5 minutes) ────────────────────────
+*/5 * * * * root echo "$(date '+%Y-%m-%d %H:%M:%S') | load=$(cat /proc/loadavg | cut -d' ' -f1-3) | mem=$(free -m | awk '/^Mem:/{print $3"/"$2"MB"}')" >> /var/log/sre/system_metrics.log
+
+# ─── Binary Log Cleanup — MariaDB (daily at midnight) ───────────────────────
+0 0 * * * root mysql -u sre_admin -p'sre_admin_pass' -e "PURGE BINARY LOGS BEFORE DATE_SUB(NOW(), INTERVAL 7 DAY);" >> /var/log/sre/db_binlog_purge.log 2>&1

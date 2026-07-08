@@ -1,0 +1,33 @@
+# =============================================================================
+# upstream.conf.j2 — Nginx Upstream Template (Jinja2)
+# =============================================================================
+# Deployed via Ansible nginx_config.yml playbook.
+# Variables are populated from Ansible vars/inventory.
+# =============================================================================
+
+# Application Service Upstream — Round Robin with health checks
+upstream app_backend {
+    least_conn;  # Route to the connection with fewest active connections
+
+    server {{ app_server_1 | default('192.168.1.100') }}:{{ app_port | default(8080) }} weight=5 max_fails=3 fail_timeout=30s;
+    server {{ app_server_2 | default('192.168.1.101') }}:{{ app_port | default(8080) }} weight=5 max_fails=3 fail_timeout=30s;
+    server {{ app_server_3 | default('192.168.1.102') }}:{{ app_port | default(8080) }} weight=5 max_fails=3 fail_timeout=30s;
+
+    keepalive 64;
+}
+
+# Payment Service Upstream — IP hash for session persistence
+upstream payment_backend {
+    ip_hash;
+
+    server {{ payment_server_1 | default('192.168.1.110') }}:{{ payment_port | default(8443) }} max_fails=2 fail_timeout=10s;
+    server {{ payment_server_2 | default('192.168.1.111') }}:{{ payment_port | default(8443) }} max_fails=2 fail_timeout=10s;
+
+    keepalive 32;
+}
+
+# Internal Admin Service — Single upstream (no LB needed)
+upstream admin_backend {
+    server {{ admin_server | default('192.168.1.120') }}:{{ admin_port | default(9090) }};
+    keepalive 8;
+}

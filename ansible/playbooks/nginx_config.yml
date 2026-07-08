@@ -1,0 +1,132 @@
+---
+# =============================================================================
+# Playbook: Nginx Proxy Configuration Rollout
+# Description: Deploys Nginx proxy configurations to production proxy nodes
+#              with config validation, graceful reload, and rollback support.
+# Usage: ansible-playbook nginx_config.yml -i inventory/hosts.ini
+# =============================================================================
+
+- name: Nginx Proxy Configuration Rollout
+  hosts: proxies
+  gather_facts: true
+  become: true
+  serial: 1   # One proxy at a time to maintain availability
+
+  vars:
+    nginx_config_dir: /etc/nginx
+    nginx_backup_dir: /var/backup/nginx
+    nginx_sites_dir: /etc/nginx/conf.d
+    rollback_enabled: true
+
+  pre_tasks:
+    - name: Ensure Nginx is installed
+      package:
+        name: nginx
+        state: present
+
+    - name: Ensure backup directory exists
+      file:
+        path: "{{ nginx_backup_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Backup current nginx configuration
+      archive:
+        path: "{{ nginx_config_dir }}"
+        dest: "{{ nginx_backup_dir }}/nginx_backup_{{ ansible_date_time.epoch }}.tar.gz"
+        format: gz
+
+    - name: Test current config before making changes
+      command: nginx -t
+      register: pre_nginx_test
+      changed_when: false
+
+    - name: Abort if current config is already broken
+      fail:
+        msg: "Pre-existing Nginx config is invalid. Fix before proceeding."
+      when: pre_nginx_test.rc != 0
+
+  tasks:
+    - name: Deploy main nginx.conf
+      template:
+        src: ../../nginx/templates/proxy.conf.j2
+        dest: "{{ nginx_config_dir }}/nginx.conf"
+        owner: root
+        group: root
+        mode: '0644'
+        backup: true
+      notify: Validate and Reload Nginx
+
+    - name: Deploy upstream configuration
+      template:
+        src: ../../nginx/templates/upstream.conf.j2
+        dest: "{{ nginx_sites_dir }}/upstream.conf"
+        owner: root
+        group: root
+        mode: '0644'
+        backup: true
+      notify: Validate and Reload Nginx
+
+    - name: Ensure Nginx is enabled and running
+      systemd:
+        name: nginx
+        enabled: true
+        state: started
+
+  post_tasks:
+    - name: Verify Nginx is responding on port 80
+      uri:
+        url: "http://{{ ansible_host }}/health"
+        method: GET
+        status_code: [200, 404]
+        timeout: 10
+      register: nginx_health
+      retries: 3
+      delay: 5
+
+    - name: Log rollout completion
+      copy:
+        content: |
+          Nginx rollout completed on {{ inventory_hostname }}
+          Time: {{ ansible_date_time.iso8601 }}
+          Config test: PASSED
+        dest: /var/log/sre/nginx_rollout_{{ ansible_date_time.date }}.log
+
+  handlers:
+    - name: Validate and Reload Nginx
+      block:
+        - name: Test new Nginx config
+          command: nginx -t
+          register: nginx_test
+
+        - name: Reload Nginx if config is valid
+          systemd:
+            name: nginx
+            state: reloaded
+          when: nginx_test.rc == 0
+
+        - name: Rollback on invalid config
+          block:
+            - name: Find latest backup
+              find:
+                paths: "{{ nginx_backup_dir }}"
+                patterns: "nginx_backup_*.tar.gz"
+                age: "-1d"
+              register: backups
+
+            - name: Restore latest backup
+              unarchive:
+                src: "{{ (backups.files | sort(attribute='mtime') | last).path }}"
+                dest: /
+                remote_src: true
+              when: backups.files | length > 0
+
+            - name: Reload after rollback
+              systemd:
+                name: nginx
+                state: reloaded
+
+            - name: Fail the play after rollback
+              fail:
+                msg: "Nginx config validation FAILED. Rolled back to previous config."
+          when: nginx_test.rc != 0 and rollback_enabled

@@ -1,0 +1,70 @@
+---
+# mariadb role — install and configure MariaDB for Galera cluster
+- name: Add MariaDB repository
+  shell: |
+    curl -LsS https://downloads.mariadb.com/MariaDB/mariadb_repo_setup | \
+    bash -s -- --mariadb-server-version="mariadb-10.11"
+  args:
+    creates: /etc/apt/sources.list.d/mariadb.list
+  when: ansible_os_family == "Debian"
+
+- name: Install MariaDB and Galera packages
+  package:
+    name:
+      - mariadb-server
+      - mariadb-client
+      - galera-4
+      - python3-pymysql
+    state: present
+
+- name: Deploy MariaDB Galera configuration
+  template:
+    src: galera.cnf.j2
+    dest: /etc/mysql/conf.d/galera.cnf
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart MariaDB
+
+- name: Ensure MariaDB data directory has correct permissions
+  file:
+    path: /var/lib/mysql
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0755'
+
+- name: Enable and start MariaDB
+  systemd:
+    name: mariadb
+    enabled: true
+    state: started
+
+- name: Secure MariaDB installation
+  mysql_user:
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    name: root
+    password: "{{ vault_db_root_password }}"
+    login_user: root
+    login_password: ""
+    check_implicit_admin: true
+    priv: "*.*:ALL,GRANT"
+  no_log: true
+  ignore_errors: true  # Idempotent on re-runs
+
+- name: Create SRE admin user for maintenance tasks
+  mysql_user:
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    login_user: root
+    login_password: "{{ vault_db_root_password }}"
+    name: sre_admin
+    password: "{{ vault_db_password }}"
+    priv: "*.*:SELECT,PROCESS,REPLICATION CLIENT,SHOW DATABASES,SHOW VIEW"
+    state: present
+  no_log: true
+
+handlers:
+  - name: Restart MariaDB
+    systemd:
+      name: mariadb
+      state: restarted
